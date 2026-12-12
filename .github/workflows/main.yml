@@ -1,0 +1,188 @@
+
+name: Build REDLINE for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '**/*.zip'
+      - '.github/workflows/main.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      WINEDEBUG: '-all'
+
+    steps:
+      - name: Checkout repository in a safe path
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Wine for Windows packaging
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64 wine32:i386 fonts-wine
+          wine --version
+
+      - name: Find and extract the newest REDLINE project
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import shutil
+          import zipfile
+
+          repo = pathlib.Path("repo").resolve()
+          candidates = []
+
+          for archive_path in repo.rglob("*.zip"):
+              if any(part in {".git", "node_modules", "build-src", "release"} for part in archive_path.parts):
+                  continue
+
+              try:
+                  with zipfile.ZipFile(archive_path) as archive:
+                      for entry in archive.infolist():
+                          if pathlib.PurePosixPath(entry.filename).name != "package.json":
+                              continue
+
+                          try:
+                              manifest = json.loads(archive.read(entry))
+                          except Exception:
+                              continue
+
+                          scripts = manifest.get("scripts") or {}
+
+                          if (
+                              manifest.get("name") == "redline-performance"
+                              and manifest.get("main") == "electron/main.cjs"
+                              and scripts.get("dist:win")
+                          ):
+                              version_text = str(manifest.get("version", "0.0.0"))
+                              version = tuple(int(x) for x in re.findall(r"\d+", version_text))
+
+                              candidates.append((
+                                  version,
+                                  archive_path.stat().st_mtime,
+                                  archive_path,
+                                  entry.filename
+                              ))
+
+                              print(f"REDLINE encontrado: {version_text} em {archive_path}")
+                              break
+
+              except (zipfile.BadZipFile, OSError) as exc:
+                  print(f"ZIP ignorado {archive_path}: {exc}")
+
+          if not candidates:
+              print("Arquivos presentes na raiz do checkout:")
+              for item in sorted(repo.iterdir()):
+                  print(f" - {item.name}")
+              raise SystemExit("Nenhum ZIP contem package.json valido do REDLINE.")
+
+          _, _, selected_zip, _ = max(candidates, key=lambda item: (item[0], item[1]))
+          print(f"ZIP selecionado: {selected_zip.name}")
+
+          destination = repo / "build-src"
+
+          if destination.exists():
+              shutil.rmtree(destination)
+
+          destination.mkdir(parents=True)
+
+          with zipfile.ZipFile(selected_zip) as archive:
+              for entry in archive.infolist():
+                  member = pathlib.PurePosixPath(entry.filename)
+                  if member.is_absolute() or ".." in member.parts:
+                      raise SystemExit(f"Caminho inseguro dentro do ZIP: {entry.filename}")
+              archive.extractall(destination)
+
+          project_manifests = []
+
+          for manifest_path in destination.rglob("package.json"):
+              try:
+                  manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+              except Exception:
+                  continue
+
+              scripts = manifest.get("scripts") or {}
+
+              if (
+                  manifest.get("name") == "redline-performance"
+                  and manifest.get("main") == "electron/main.cjs"
+                  and scripts.get("dist:win")
+              ):
+                  project_manifests.append((manifest_path, manifest))
+
+          if len(project_manifests) != 1:
+              raise SystemExit(
+                  f"Esperado exatamente um package.json REDLINE; encontrados: {len(project_manifests)}"
+              )
+
+          manifest_path, manifest = project_manifests[0]
+          project_dir = manifest_path.parent
+
+          print(f"Projeto validado: {manifest.get('name')} v{manifest.get('version')}")
+          print(f"Diretorio: {project_dir}")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"REDLINE_PROJECT_DIR={project_dir}\n")
+          PY
+
+      - name: Install project dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$REDLINE_PROJECT_DIR"
+          npm install --no-audit --no-fund
+
+      - name: Run tests and build Windows portable EXE
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$REDLINE_PROJECT_DIR"
+          npm run dist:win
+
+      - name: Verify generated EXE
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=("$REDLINE_PROJECT_DIR"/release/*.exe)
+
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "Nenhum EXE encontrado."
+            find "$REDLINE_PROJECT_DIR" -maxdepth 4 -type f -iname '*.exe' -print
+            exit 1
+          fi
+
+          printf 'EXE gerado: %s\n' "${files[@]}"
+
+      - name: Upload REDLINE Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDLINE-Performance-Windows
+          path: repo/build-src/**/release/*.exe
+          if-no-files-found: error
+          retention-days: 14
